@@ -2,7 +2,7 @@
 # AI Dev Pipeline — Reusable Workflow
 #
 # 呼び出し方（各プロジェクトの .github/workflows/ai.yml から）:
-#   uses: ububdoo-star/ai-workflow/.github/workflows/ai-pipeline.yml@main
+#   uses: nico-co-work/ai-workflow/.github/workflows/ai-pipeline.yml@main
 #
 # フロー:
 #   [Issue/手動トリガー]
@@ -88,7 +88,7 @@ jobs:
       - name: ai-workflow スクリプトをチェックアウト
         uses: actions/checkout@v4
         with:
-          repository: ububdoo-star/ai-workflow
+          repository: nico-co-work/ai-workflow
           path: .ai-pipeline-scripts
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -156,7 +156,7 @@ jobs:
       - name: ai-workflow スクリプトをチェックアウト
         uses: actions/checkout@v4
         with:
-          repository: ububdoo-star/ai-workflow
+          repository: nico-co-work/ai-workflow
           path: .ai-pipeline-scripts
           token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -334,7 +334,7 @@ jobs:
       - name: ai-workflow スクリプトをチェックアウト
         uses: actions/checkout@v4
         with:
-          repository: ububdoo-star/ai-workflow
+          repository: nico-co-work/ai-workflow
           path: .ai-pipeline-scripts
           token: ${{ secrets.GITHUB_TOKEN }}
 
