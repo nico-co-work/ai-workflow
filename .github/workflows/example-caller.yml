@@ -1,0 +1,54 @@
+##############################################################################
+# 各プロジェクト用の呼び出しワークフロー
+#
+# このファイルを YOUR_PROJECT/.github/workflows/ai.yml にコピーして使用
+# GitHub Organization/ユーザー名: ububdoo-star
+##############################################################################
+
+name: AI Pipeline
+
+on:
+  # Issue に "ai-implement" ラベルを付けると自動実行
+  issues:
+    types: [labeled]
+
+  # GitHub UI から手動実行
+  workflow_dispatch:
+    inputs:
+      instruction:
+        description: '何を実装しますか？（自然言語で）'
+        required: true
+        type: string
+      issue_number:
+        description: '関連Issue番号（任意）'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  ai-pipeline:
+    # ラベルトリガーの場合は "ai-implement" ラベルのみ実行
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && github.event.label.name == 'ai-implement')
+
+    uses: ububdoo-star/ai-workflow/.github/workflows/ai-pipeline.yml@main
+    with:
+      instruction: >-
+        ${{
+          github.event_name == 'workflow_dispatch'
+          && inputs.instruction
+          || format('{0}\n\n{1}', github.event.issue.title, github.event.issue.body)
+        }}
+      issue_number: >-
+        ${{
+          github.event_name == 'workflow_dispatch'
+          && inputs.issue_number
+          || github.event.issue.number
+        }}
+      base_branch: main
+      max_implement_retries: 3
+      max_review_retries: 3
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

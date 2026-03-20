@@ -1,0 +1,499 @@
+##############################################################################
+# AI Dev Pipeline — Reusable Workflow
+#
+# 呼び出し方（各プロジェクトの .github/workflows/ai.yml から）:
+#   uses: ububdoo-star/ai-workflow/.github/workflows/ai-pipeline.yml@main
+#
+# フロー:
+#   [Issue/手動トリガー]
+#       ↓
+#   Job1: Codex がデザインドキュメント生成
+#       ↓
+#   Job2: Claude が実装 → テスト自動実行
+#         ↳ 失敗したら Claude にフィードバック → 最大 N 回ループ
+#         ↳ 全失敗でも続行（PR を作って人間に見せる）
+#       ↓
+#   Job3: PR 作成
+#       ↓
+#   Job4: Codex がコードレビュー → 問題あれば Claude が修正 → 再テスト
+#         ↳ 最大 N 回ループ
+#       ↓
+#   Job5: 最終サマリーを PR にコメント / Issue をクローズ
+##############################################################################
+
+name: AI Dev Pipeline (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      instruction:
+        description: '実装指示（自然言語）'
+        type: string
+        required: true
+      issue_number:
+        description: '関連Issue番号（任意）'
+        type: string
+        required: false
+        default: ''
+      base_branch:
+        description: 'ベースブランチ名'
+        type: string
+        required: false
+        default: 'main'
+      max_implement_retries:
+        description: '実装ループの最大試行回数'
+        type: number
+        required: false
+        default: 3
+      max_review_retries:
+        description: 'レビューループの最大試行回数'
+        type: number
+        required: false
+        default: 3
+    secrets:
+      OPENAI_API_KEY:
+        required: true
+      ANTHROPIC_API_KEY:
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+##############################################################################
+# JOB 1: Codex でデザインドキュメントを生成
+##############################################################################
+jobs:
+  design:
+    name: "📐 Codex: Design"
+    runs-on: ubuntu-latest
+    outputs:
+      branch_name: ${{ steps.branch.outputs.name }}
+
+    steps:
+      - name: リポジトリをチェックアウト
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Python セットアップ
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: AI ライブラリインストール
+        run: pip install -q openai anthropic
+
+      - name: ai-workflow スクリプトをチェックアウト
+        uses: actions/checkout@v4
+        with:
+          repository: ububdoo-star/ai-workflow
+          path: .ai-pipeline-scripts
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Git 設定
+        run: |
+          git config user.name "AI Pipeline Bot"
+          git config user.email "ai-pipeline@github-actions[bot].com"
+
+      - name: フィーチャーブランチを作成
+        id: branch
+        run: |
+          BRANCH="ai-feature/run-${{ github.run_number }}"
+          git checkout -b "$BRANCH"
+          echo "name=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Codex でデザインドキュメントを生成
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          python .ai-pipeline-scripts/scripts/codex_design.py \
+            --instruction "${{ inputs.instruction }}" \
+            --output design.md
+
+      - name: デザインドキュメントをコミット＆プッシュ
+        run: |
+          git add design.md
+          git commit -m "design: Codex が生成したデザインドキュメント
+
+          指示: ${{ inputs.instruction }}
+          Run: #${{ github.run_number }}"
+          git push origin "${{ steps.branch.outputs.name }}"
+
+      - name: デザインドキュメントをアーティファクトとして保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: design-doc
+          path: design.md
+
+##############################################################################
+# JOB 2: Claude が実装 → テスト → ループ（最大 N 回）
+##############################################################################
+  implement:
+    name: "🔨 Claude: Implement & Test Loop"
+    needs: design
+    runs-on: ubuntu-latest
+    outputs:
+      success: ${{ steps.loop.outputs.success }}
+      attempts: ${{ steps.loop.outputs.attempts }}
+
+    steps:
+      - name: フィーチャーブランチをチェックアウト
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.design.outputs.branch_name }}
+          fetch-depth: 0
+
+      - name: Python セットアップ
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: AI ライブラリインストール
+        run: pip install -q openai anthropic
+
+      - name: ai-workflow スクリプトをチェックアウト
+        uses: actions/checkout@v4
+        with:
+          repository: ububdoo-star/ai-workflow
+          path: .ai-pipeline-scripts
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: デザインドキュメントをダウンロード
+        uses: actions/download-artifact@v4
+        with:
+          name: design-doc
+
+      - name: Git 設定
+        run: |
+          git config user.name "AI Pipeline Bot"
+          git config user.email "ai-pipeline@github-actions[bot].com"
+
+      - name: 実装＆テスト ループ
+        id: loop
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MAX_RETRIES: ${{ inputs.max_implement_retries }}
+        run: |
+          SUCCESS=false
+          ERROR_FEEDBACK=""
+
+          for ATTEMPT in $(seq 1 "$MAX_RETRIES"); do
+            echo ""
+            echo "=========================================="
+            echo "  実装試行 $ATTEMPT / $MAX_RETRIES"
+            echo "=========================================="
+
+            # Claude で実装
+            python .ai-pipeline-scripts/scripts/claude_implement.py \
+              --design design.md \
+              --error-feedback "$ERROR_FEEDBACK" \
+              --output-json implement_result.json
+
+            # テスト実行
+            echo ""
+            echo "--- テスト実行 ---"
+            if python .ai-pipeline-scripts/scripts/run_tests.py; then
+              echo ""
+              echo "✅ テスト PASSED（試行 $ATTEMPT 回目）"
+              SUCCESS=true
+              ATTEMPTS=$ATTEMPT
+
+              # 成功コミット
+              git add -A
+              if ! git diff --staged --quiet; then
+                git commit -m "feat: Claude による実装（テスト通過）
+
+                試行: $ATTEMPT / $MAX_RETRIES
+                指示: ${{ inputs.instruction }}"
+                git push origin "${{ needs.design.outputs.branch_name }}"
+              fi
+              break
+            else
+              echo ""
+              echo "❌ テスト FAILED（試行 $ATTEMPT 回目）"
+              ERROR_FEEDBACK=$(cat test_output.txt 2>/dev/null || echo "テスト失敗")
+              ATTEMPTS=$ATTEMPT
+
+              # 失敗状態でコミット（途中経過を残す）
+              git add -A
+              if ! git diff --staged --quiet; then
+                git commit -m "wip: 実装途中（テスト失敗 試行$ATTEMPT回目）
+
+                エラー概要: $(echo "$ERROR_FEEDBACK" | head -5)"
+                git push origin "${{ needs.design.outputs.branch_name }}"
+              fi
+
+              if [ "$ATTEMPT" -eq "$MAX_RETRIES" ]; then
+                echo "⚠️ 最大試行回数 ($MAX_RETRIES) に達しました。テストは失敗のまま続行します。"
+              fi
+            fi
+          done
+
+          echo "success=$SUCCESS" >> "$GITHUB_OUTPUT"
+          echo "attempts=$ATTEMPTS" >> "$GITHUB_OUTPUT"
+
+      - name: テスト結果をアーティファクトとして保存
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-output
+          path: test_output.txt
+          if-no-files-found: ignore
+
+##############################################################################
+# JOB 3: PR 作成
+##############################################################################
+  create_pr:
+    name: "📋 Create PR"
+    needs: [design, implement]
+    runs-on: ubuntu-latest
+    if: always() && needs.design.result == 'success'
+    outputs:
+      pr_number: ${{ steps.create.outputs.pr_number }}
+      pr_url: ${{ steps.create.outputs.pr_url }}
+
+    steps:
+      - name: フィーチャーブランチをチェックアウト
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.design.outputs.branch_name }}
+
+      - name: PR を作成
+        id: create
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMPL_OK="${{ needs.implement.outputs.success }}"
+          ATTEMPTS="${{ needs.implement.outputs.attempts }}"
+          MAX="${{ inputs.max_implement_retries }}"
+
+          TEST_BADGE=$([ "$IMPL_OK" = "true" ] && echo "✅ 通過" || echo "⚠️ 失敗（手動修正が必要）")
+          ISSUE_LINE=""
+          if [ -n "${{ inputs.issue_number }}" ]; then
+            ISSUE_LINE="**関連Issue:** #${{ inputs.issue_number }}"
+          fi
+
+          PR_URL=$(gh pr create \
+            --title "feat: ${{ inputs.instruction }}" \
+            --body "## 🤖 AI 自動実装 PR
+
+          **指示:** ${{ inputs.instruction }}
+          $ISSUE_LINE
+
+          ---
+
+          ## パイプライン結果
+
+          | ステップ | 担当 | 状態 |
+          |--------|------|------|
+          | デザイン生成 | Codex (GPT-4o) | ✅ 完了 |
+          | コード実装 | Claude (claude-sonnet-4-6) | $TEST_BADGE |
+          | テスト | 自動 | $TEST_BADGE (試行 $ATTEMPTS / $MAX 回) |
+          | コードレビュー | Codex (GPT-4o) | ⏳ 実行中... |
+
+          ---
+
+          > 🤖 このPRはAI Pipelineにより自動生成されました。
+          > レビュー完了後に人間がマージしてください。" \
+            --base "${{ inputs.base_branch }}" \
+            --head "${{ needs.design.outputs.branch_name }}")
+
+          PR_NUMBER=$(echo "$PR_URL" | grep -o '[0-9]*$')
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+          echo "PR作成完了: $PR_URL"
+
+##############################################################################
+# JOB 4: Codex レビュー → Claude 修正 → 再テスト ループ（最大 N 回）
+##############################################################################
+  review:
+    name: "🔍 Codex: Review & Fix Loop"
+    needs: [design, implement, create_pr]
+    runs-on: ubuntu-latest
+    if: always() && needs.create_pr.result == 'success'
+    outputs:
+      approved: ${{ steps.loop.outputs.approved }}
+
+    steps:
+      - name: フィーチャーブランチをチェックアウト
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.design.outputs.branch_name }}
+          fetch-depth: 0
+
+      - name: Python セットアップ
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: AI ライブラリインストール
+        run: pip install -q openai anthropic
+
+      - name: ai-workflow スクリプトをチェックアウト
+        uses: actions/checkout@v4
+        with:
+          repository: ububdoo-star/ai-workflow
+          path: .ai-pipeline-scripts
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: デザインドキュメントをダウンロード
+        uses: actions/download-artifact@v4
+        with:
+          name: design-doc
+
+      - name: Git 設定
+        run: |
+          git config user.name "AI Pipeline Bot"
+          git config user.email "ai-pipeline@github-actions[bot].com"
+
+      - name: レビュー＆修正 ループ
+        id: loop
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAX_RETRIES: ${{ inputs.max_review_retries }}
+          PR_NUMBER: ${{ needs.create_pr.outputs.pr_number }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
+        run: |
+          APPROVED=false
+
+          for ATTEMPT in $(seq 1 "$MAX_RETRIES"); do
+            echo ""
+            echo "=========================================="
+            echo "  レビュー試行 $ATTEMPT / $MAX_RETRIES"
+            echo "=========================================="
+
+            # Codex でレビュー
+            if python .ai-pipeline-scripts/scripts/codex_review.py \
+              --design design.md \
+              --base-branch "$BASE_BRANCH" \
+              --output review_result.json; then
+
+              echo "✅ Codex レビュー: 承認（試行 $ATTEMPT 回目）"
+              APPROVED=true
+
+              SUMMARY=$(python3 -c "
+          import json, sys
+          r = json.load(open('review_result.json'))
+          print(r.get('summary', '問題なし'))
+          " 2>/dev/null || echo "承認")
+
+              gh pr comment "$PR_NUMBER" --body "## ✅ Codex レビュー: 承認
+
+          **試行:** $ATTEMPT / $MAX_RETRIES
+          **総評:** $SUMMARY
+
+          このPRはAIレビューを通過しました。人間によるマージをお待ちしています。"
+              break
+
+            else
+              echo "❌ Codex レビュー: 問題あり（試行 $ATTEMPT 回目）"
+
+              # レビュー結果をPRにコメント
+              REVIEW_SUMMARY=$(python3 -c "
+          import json, sys
+          r = json.load(open('review_result.json'))
+          issues = '\n'.join(f'- {i}' for i in r.get('issues', []))
+          print(f\"**重要度:** {r.get('severity', '?')}\n**総評:** {r.get('summary', '')}\n\n**問題点:**\n{issues}\")
+          " 2>/dev/null || cat review_result.json)
+
+              gh pr comment "$PR_NUMBER" --body "## 🔍 Codex レビュー: 要修正（試行 $ATTEMPT / $MAX_RETRIES）
+
+          $REVIEW_SUMMARY
+
+          → Claude が自動修正します..."
+
+              if [ "$ATTEMPT" -eq "$MAX_RETRIES" ]; then
+                echo "⚠️ 最大レビュー試行回数 ($MAX_RETRIES) に達しました"
+                gh pr comment "$PR_NUMBER" --body "## ⚠️ レビュー: 最大試行回数到達
+
+          $MAX_RETRIES 回の試行後もすべての問題を解決できませんでした。
+          **手動でのレビューと修正が必要です。**"
+                break
+              fi
+
+              # Claude で修正
+              echo ""
+              echo "--- Claude で修正中 ---"
+              python .ai-pipeline-scripts/scripts/claude_fix.py \
+                --review review_result.json \
+                --design design.md
+
+              # 修正後にテスト実行
+              echo ""
+              echo "--- 修正後テスト確認 ---"
+              python .ai-pipeline-scripts/scripts/run_tests.py || true
+
+              # 修正をコミット
+              git add -A
+              if ! git diff --staged --quiet; then
+                git commit -m "fix: Codex レビュー指摘を修正（試行 $ATTEMPT 回目）"
+                git push origin "${{ needs.design.outputs.branch_name }}"
+                echo "修正をプッシュしました"
+              else
+                echo "修正なし（変更が検出されませんでした）"
+              fi
+            fi
+          done
+
+          echo "approved=$APPROVED" >> "$GITHUB_OUTPUT"
+
+##############################################################################
+# JOB 5: 最終サマリー & Issue クローズ
+##############################################################################
+  finalize:
+    name: "🎉 Finalize"
+    needs: [design, implement, create_pr, review]
+    runs-on: ubuntu-latest
+    if: always() && needs.create_pr.result == 'success'
+
+    steps:
+      - name: 最終サマリーを PR にコメント
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMPL_OK="${{ needs.implement.outputs.success }}"
+          IMPL_ATTEMPTS="${{ needs.implement.outputs.attempts }}"
+          REVIEW_OK="${{ needs.review.outputs.approved }}"
+          PR_NUMBER="${{ needs.create_pr.outputs.pr_number }}"
+          PR_URL="${{ needs.create_pr.outputs.pr_url }}"
+
+          impl_icon=$([ "$IMPL_OK" = "true" ] && echo "✅" || echo "⚠️")
+          review_icon=$([ "$REVIEW_OK" = "true" ] && echo "✅" || echo "⚠️")
+
+          ISSUE_LINE=""
+          if [ -n "${{ inputs.issue_number }}" ]; then
+            ISSUE_LINE="**→ Closes #${{ inputs.issue_number }}**"
+          fi
+
+          gh pr comment "$PR_NUMBER" --body "## 🤖 AI Pipeline 完了レポート
+
+          | ステップ | 担当 | 結果 |
+          |--------|------|------|
+          | 📐 デザイン生成 | Codex (GPT-4o) | ✅ |
+          | 🔨 コード実装 | Claude (claude-sonnet-4-6) | $impl_icon (試行 $IMPL_ATTEMPTS 回) |
+          | 🧪 自動テスト | GitHub Actions | $impl_icon |
+          | 🔍 コードレビュー | Codex (GPT-4o) | $review_icon |
+          | 🔧 レビュー修正 | Claude (claude-sonnet-4-6) | $review_icon |
+
+          $ISSUE_LINE
+
+          ---
+
+          **指示:** ${{ inputs.instruction }}
+
+          > レビューの上、問題なければマージしてください 🚀"
+
+      - name: Issue に完了通知（Issue 番号が指定されている場合）
+        if: ${{ inputs.issue_number != '' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue comment "${{ inputs.issue_number }}" \
+            --body "🤖 AI Pipeline が実装を完了しました！
+          PR: ${{ needs.create_pr.outputs.pr_url }}
+
+          レビュー・マージをお願いします。"
